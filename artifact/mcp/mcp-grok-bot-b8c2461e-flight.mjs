@@ -24572,27 +24572,50 @@ var __webpack_modules__ = {
                 this.code = code;
             }
         }
-        function encryptedPayload(wrapped) {
-            if (wrapped.version != null && wrapped.version !== 1 && wrapped.version !== 2 && wrapped.version !== 3) {
+        const ENTRY_MAP_VERSIONS = new Set([
+            2,
+            3,
+            4
+        ]);
+        const DESCRIPTOR_V4_MAX_AGE_MS = 10080 * 60 * 1000;
+        function isPlainObject(value) {
+            return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+        }
+        function extractWrappedDescriptor(wrapped) {
+            if (!isPlainObject(wrapped)) {
+                throw new GrokBotGatewaySessionError("MISSING_ENCRYPTED_PAYLOAD", "Grok Bot gateway descriptor is missing an encrypted payload.");
+            }
+            if (wrapped.version != null && wrapped.version !== 1 && !ENTRY_MAP_VERSIONS.has(wrapped.version)) {
                 throw new GrokBotGatewaySessionError("UNSUPPORTED_VERSION", `Unsupported Grok Bot gateway descriptor version ${wrapped.version}.`);
             }
             let encrypted;
-            if (wrapped.version === 2 || wrapped.version === 3) {
-                const entries = Object.values(wrapped.entries ?? {});
+            let savedAtMs;
+            if (ENTRY_MAP_VERSIONS.has(wrapped.version)) {
+                const entries = isPlainObject(wrapped.entries) ? Object.values(wrapped.entries) : [];
                 if (entries.length === 0) {
                     throw new GrokBotGatewaySessionError("EMPTY_ENTRIES", "Grok Bot gateway descriptor has no saved gateway entries.");
                 }
                 if (entries.length > 1) {
                     throw new GrokBotGatewaySessionError("AMBIGUOUS_ENTRIES", "Grok Bot gateway descriptor has multiple saved gateway entries and no active entry selection.");
                 }
-                encrypted = entries[0]?.encrypted;
+                const entry = entries[0];
+                if (wrapped.version === 4) {
+                    if (!isPlainObject(entry) || typeof entry.savedAtMs !== "number" || !Number.isFinite(entry.savedAtMs)) {
+                        throw new GrokBotGatewaySessionError("INVALID_ENTRY", "Grok Bot gateway descriptor entry is missing a valid savedAtMs timestamp.");
+                    }
+                    savedAtMs = entry.savedAtMs;
+                }
+                encrypted = entry?.encrypted;
             } else {
                 encrypted = wrapped.encrypted;
             }
             if (typeof encrypted !== "string" || !encrypted) {
                 throw new GrokBotGatewaySessionError("MISSING_ENCRYPTED_PAYLOAD", "Grok Bot gateway descriptor is missing an encrypted payload.");
             }
-            return encrypted;
+            return {
+                encrypted,
+                savedAtMs
+            };
         }
         function safeStorageKey(password, platform) {
             const iterations = platform === "linux" ? 1 : 1003;
@@ -24770,7 +24793,7 @@ var __webpack_modules__ = {
         function grokBotActiveAccountKey(options = {}) {
             return activeAppAccount(options)?.key ?? null;
         }
-        function loadGrokBotAppCredentials({ home = (0, node_os__rspack_import_3.homedir)(), platform = process.platform, env = process.env, appData, expectedAccountKey, getKeychainPassword = readKeychainPassword, unprotectData = unprotectWithDpapi } = {}) {
+        function loadGrokBotAppCredentials1({ home = (0, node_os__rspack_import_3.homedir)(), platform = process.platform, env = process.env, appData, expectedAccountKey, getKeychainPassword = readKeychainPassword, unprotectData = unprotectWithDpapi } = {}) {
             const effectiveEnv = sessionEnv({
                 env,
                 appData
@@ -24812,7 +24835,7 @@ var __webpack_modules__ = {
                 }
             };
         }
-        function loadGrokBotGatewaySession({ platform = process.platform, home = (0, node_os__rspack_import_3.homedir)(), env = process.env, appData, getKeychainPassword = readKeychainPassword, unprotectData = unprotectWithDpapi } = {}) {
+        function loadGrokBotGatewaySession({ platform = process.platform, home = (0, node_os__rspack_import_3.homedir)(), env = process.env, appData, now = Date.now, maxAgeMs = DESCRIPTOR_V4_MAX_AGE_MS, getKeychainPassword = readKeychainPassword, unprotectData = unprotectWithDpapi } = {}) {
             if (!SUPPORTED_PLATFORMS.has(platform)) return null;
             const effectiveEnv = sessionEnv({
                 env,
@@ -24821,7 +24844,10 @@ var __webpack_modules__ = {
             const path = grokBotGatewayDescriptorPath(home, platform, effectiveEnv);
             if (!(0, node_fs__rspack_import_2.existsSync)(path)) return null;
             const wrapped = JSON.parse((0, node_fs__rspack_import_2.readFileSync)(path, "utf8"));
-            const encrypted = encryptedPayload(wrapped);
+            const { encrypted, savedAtMs } = extractWrappedDescriptor(wrapped);
+            if (savedAtMs !== undefined && now() - savedAtMs > maxAgeMs) {
+                throw new GrokBotGatewaySessionError("EXPIRED_DESCRIPTOR", "Grok Bot gateway descriptor has expired.");
+            }
             const clear = decryptAppSecret(encrypted, {
                 platform,
                 home,
@@ -24830,12 +24856,23 @@ var __webpack_modules__ = {
                 unprotectData
             });
             const descriptor = JSON.parse(clear);
-            if (!descriptor.baseUrl || !descriptor.token) {
+            if (!isPlainObject(descriptor) || typeof descriptor.baseUrl !== "string" || !descriptor.baseUrl.trim() || typeof descriptor.token !== "string" || !descriptor.token.trim()) {
                 throw new GrokBotGatewaySessionError("INCOMPLETE_DESCRIPTOR", "Decrypted Grok Bot gateway descriptor is incomplete.");
             }
+            if (descriptor.headers !== undefined && (!isPlainObject(descriptor.headers) || !Object.values(descriptor.headers).every((value)=>typeof value === "string"))) {
+                throw new GrokBotGatewaySessionError("INCOMPLETE_DESCRIPTOR", "Decrypted Grok Bot gateway descriptor has invalid headers.");
+            }
+            if (descriptor.authorizationRefreshAtMs !== undefined) {
+                if (typeof descriptor.authorizationRefreshAtMs !== "number" || !Number.isFinite(descriptor.authorizationRefreshAtMs)) {
+                    throw new GrokBotGatewaySessionError("INCOMPLETE_DESCRIPTOR", "Decrypted Grok Bot gateway descriptor has an invalid authorizationRefreshAtMs timestamp.");
+                }
+                if (now() >= descriptor.authorizationRefreshAtMs) {
+                    throw new GrokBotGatewaySessionError("EXPIRED_DESCRIPTOR", "Grok Bot gateway descriptor has expired.");
+                }
+            }
             return {
-                gatewayUrl: String(descriptor.baseUrl).replace(/\/$/, ""),
-                gatewayToken: String(descriptor.token),
+                gatewayUrl: descriptor.baseUrl.trim().replace(/\/$/, ""),
+                gatewayToken: descriptor.token.trim(),
                 headers: descriptor.headers ?? {}
             };
         }
@@ -24865,8 +24902,9 @@ var __webpack_modules__ = {
             AO: ()=>grokBotAppVersion,
             B3: ()=>grokBotActiveAccountKey,
             Z2: ()=>loadGrokBotGatewaySession,
+            _T: ()=>hasGrokBotAppCredentials1,
             dQ: ()=>grokBotGatewayDescriptorPath,
-            gF: ()=>loadGrokBotAppCredentials
+            gF: ()=>loadGrokBotAppCredentials1
         });
     },
     "./src/core/claude-channel.js" (__unused_rspack___webpack_module__, __webpack_exports__, __webpack_require__) {
@@ -28194,6 +28232,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
         }
         const GATEWAY_TIMEOUT_MS = 30000;
         const GATEWAY_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+        const LIST_AGENTS_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
         const READ_ONLY_METHODS = new Set([
             "listAgents",
             "getAgentWorkflows",
@@ -28245,7 +28284,13 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 loaded = (0, _app_session_js__rspack_import_2.Z2)(options);
             } catch (error) {
                 if (accessTokenFromEnv()) return null;
-                throw error instanceof Error ? new GatewayError(error.message) : error;
+                if (error?.code === "EXPIRED_DESCRIPTOR" && (0, _app_session_js__rspack_import_2._T)(options)) return null;
+                if (error instanceof Error) {
+                    const wrapped = new GatewayError(error.message);
+                    if ("code" in error && error.code !== undefined) wrapped.code = error.code;
+                    throw wrapped;
+                }
+                throw error;
             }
             if (!loaded) return null;
             return {
@@ -28284,8 +28329,8 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             }
             return Buffer.concat(chunks.map((c)=>Buffer.from(c.buffer ?? c, c.byteOffset ?? 0, c.byteLength ?? c.length))).toString("utf8");
         }
-        async function readJson(res) {
-            const text = await readTextCapped(res, GATEWAY_MAX_RESPONSE_BYTES);
+        async function readJson(res, maxBytes = GATEWAY_MAX_RESPONSE_BYTES) {
+            const text = await readTextCapped(res, maxBytes);
             if (!text) return {};
             try {
                 return JSON.parse(text);
@@ -28429,7 +28474,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             await state.pending;
             assertGatewayActive(signal);
         }
-        async function gatewayCall(session, method, body = {}, { signal, reconnected = false } = {}) {
+        async function gatewayCall(session, method, body = {}, { signal, reconnected = false, maxResponseBytes } = {}) {
             assertGatewayActive(signal);
             const base = (0, _url_policy_js__rspack_import_4.Re)(session.gatewayUrl, {
                 kind: "gateway"
@@ -28449,7 +28494,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             let res, data;
             try {
                 res = await fetch(url, options);
-                data = await readJson(res);
+                data = await readJson(res, maxResponseBytes ?? (method === "listAgents" ? LIST_AGENTS_MAX_RESPONSE_BYTES : GATEWAY_MAX_RESPONSE_BYTES));
             } catch (error) {
                 if (!prompt) assertGatewayActive(signal);
                 throw error;
@@ -28489,6 +28534,9 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 } : {},
                 ...hidden !== undefined ? {
                     hiddenFromSidebar: Boolean(hidden)
+                } : {},
+                ...agent.harness ? {
+                    harness: String(agent.harness)
                 } : {},
                 isGroup: agent.isGroup === true || agent.isGroup == null && Array.isArray(memberIds) && memberIds.length > 0,
                 memberIds: Array.isArray(memberIds) ? memberIds : []
@@ -28544,6 +28592,57 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             });
             return unwrapOne(data);
         }
+        const PROFILE_FIELDS = null && [
+            "name",
+            "description",
+            "title",
+            "avatarShape",
+            "avatarColor"
+        ];
+        async function backendJson(session, method, body, signal) {
+            const state = reconnectStates.get(session);
+            if (!state) return null;
+            const credentials = state.accountKey ? loadGrokBotAppCredentials({
+                ...state.appSessionOptions,
+                expectedAccountKey: state.accountKey
+            }) : {
+                accessToken: state.accessToken
+            };
+            if (!credentials?.accessToken) return null;
+            const url = assertAllowedCredentialUrl(backendBase(), {
+                kind: "backend"
+            }) + "/aiserver.v1.GrokBotService/" + method;
+            const res = await fetch(url, {
+                method: "POST",
+                redirect: "error",
+                signal: gatewayDeadline(signal),
+                headers: {
+                    ...ensureSandboxHeaders(credentials.accessToken),
+                    "x-cursor-client-os": process.platform,
+                    "x-cursor-client-source": "sand-desktop",
+                    "x-ghost-mode": "true",
+                    "x-request-id": randomUUID(),
+                    ...credentials.teamId === undefined ? {} : {
+                        "x-cursor-team-id": credentials.teamId
+                    }
+                },
+                body: JSON.stringify(body)
+            });
+            const data = await readJson(res);
+            if (!res.ok) {
+                const detail = data.message || data.error || data.raw || res.statusText;
+                throw new GatewayError(method + " failed: " + res.status + " " + redactSecrets(String(detail).slice(0, 300)), {
+                    status: res.status,
+                    method
+                });
+            }
+            return data;
+        }
+        async function ownedServerAgentId(session, agentId) {
+            const data = await backendJson(session, "ListGrokBotAgents", {});
+            const agent = (data?.agents || []).find((a)=>a.agentId === agentId);
+            return agent && agent.viewerIsOwner !== false && agent.harness === "temporal" ? String(agent.id) : null;
+        }
         async function updateAgent(session, ref, patch = {}) {
             const rec = await resolveRef(session, ref);
             if (patch.name !== undefined && !String(patch.name).trim()) {
@@ -28556,10 +28655,35 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             if (patch.title !== undefined) profile.title = String(patch.title);
             if (patch.avatarShape !== undefined) profile.avatarShape = assertAvatar("shape", patch.avatarShape, AVATAR_SHAPES);
             if (patch.avatarColor !== undefined) profile.avatarColor = assertAvatar("color", patch.avatarColor, AVATAR_COLORS);
-            await gatewayCall(session, "updateAgent", {
-                id: rec.id,
-                profile
-            });
+            const editedFields = PROFILE_FIELDS.filter((field)=>patch[field] !== undefined);
+            if (editedFields.length) {
+                let held = {};
+                const serverId = await ownedServerAgentId(session, rec.id);
+                if (serverId) {
+                    const changed = Object.fromEntries(editedFields.map((field)=>[
+                            field,
+                            profile[field]
+                        ]));
+                    const saved = await backendJson(session, "UpdateGrokBotAgent", {
+                        id: serverId,
+                        ...changed,
+                        partialUpdate: true
+                    });
+                    const savedAtMs = Number(saved?.agent?.updatedAtMs);
+                    held = {
+                        serverHeldFields: editedFields,
+                        ...savedAtMs > 0 ? {
+                            serverSavedAtMs: savedAtMs
+                        } : {}
+                    };
+                }
+                await gatewayCall(session, "updateAgent", {
+                    id: rec.id,
+                    profile,
+                    editedFields,
+                    ...held
+                });
+            }
             if (patch.notifyOnAgentUpdates !== undefined) {
                 await gatewayCall(session, "setAgentNotifyOnUpdates", {
                     id: rec.id,
@@ -28681,15 +28805,43 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 ...memberIds
             ];
         }
+        async function backendCreateRoom(session, { name, description, memberAgentIds }) {
+            const clientNonce = randomUUID();
+            const data = await backendJson(session, "CreateGrokBotRoom", {
+                agentId: clientNonce,
+                name,
+                description,
+                memberAgentIds,
+                humanMemberUserIds: []
+            });
+            if (data === null) return null;
+            if (data?.agent?.agentId !== clientNonce) {
+                throw new GatewayError("CreateGrokBotRoom did not confirm the new group's id", {
+                    method: "CreateGrokBotRoom"
+                });
+            }
+            for(let attempt = 0; attempt < 20; attempt++){
+                const rec = (await listAgents(session)).find((r)=>r.id === clientNonce);
+                if (rec) return rec;
+                await new Promise((resolve)=>setTimeout(resolve, 1000));
+            }
+            return {
+                id: clientNonce,
+                name,
+                description,
+                memberIds: memberAgentIds,
+                isGroup: true
+            };
+        }
         async function createGroup(session, input) {
             const records = await listAgents(session);
             const memberAgentIds = normalizeMemberIds(records, input.memberIds || []);
-            const data = await gatewayCall(session, "createGroup", {
+            const fields = {
                 name: input.name,
                 description: input.description || "",
                 memberAgentIds
-            });
-            const rec = unwrapOne(data);
+            };
+            const rec = await backendCreateRoom(session, fields) ?? unwrapOne(await gatewayCall(session, "createGroup", fields));
             const extras = {};
             if (input.title) extras.title = input.title;
             if (input.avatarShape) extras.avatarShape = input.avatarShape;
@@ -28733,6 +28885,138 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             const next = group.memberIds.filter((id)=>id !== member.id);
             return setGroupMembers(session, group.id, next);
         }
+        const ACCEPTED_SERVER_DELIVERIES = new Set([
+            "GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_BOX",
+            "GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_TEMPORAL",
+            "GROK_BOT_USER_MESSAGE_DELIVERY_DUPLICATE"
+        ]);
+        function isServerHostedSendPromptError(err) {
+            if (!(err instanceof GatewayError) || err.status !== 409) return false;
+            return /runs on the server|can't message it|cannot message it|update the app/i.test(err.message || "");
+        }
+        function rejectedSendError(message, { status, method, targetId, cause } = {}) {
+            const err = cause instanceof Error ? Object.assign(new GatewayError(message, {
+                status,
+                method
+            }), {
+                cause
+            }) : new GatewayError(message, {
+                status,
+                method
+            });
+            err.delivery = "rejected";
+            if (targetId != null) err.targetId = targetId;
+            return err;
+        }
+        function backendCredentialsForSession(session) {
+            const state = reconnectStates.get(session);
+            if (state?.accountKey) {
+                return (0, _app_session_js__rspack_import_2.gF)({
+                    ...state.appSessionOptions,
+                    expectedAccountKey: state.accountKey
+                });
+            }
+            if (state?.accessToken) {
+                return {
+                    accessToken: state.accessToken
+                };
+            }
+            if (gatewayOverride()) return null;
+            return (0, _app_session_js__rspack_import_2.gF)() || (accessTokenFromEnv() ? {
+                accessToken: accessTokenFromEnv()
+            } : null);
+        }
+        async function sendServerUserMessage(session, rec, body, extra = {}) {
+            let creds;
+            try {
+                creds = backendCredentialsForSession(session);
+            } catch (error) {
+                throw rejectedSendError("Cannot send to a server-hosted Grok Bot: " + (error instanceof Error ? error.message : String(error)), {
+                    status: 401,
+                    method: "SendGrokBotUserMessage",
+                    targetId: rec.id,
+                    cause: error
+                });
+            }
+            if (!creds?.accessToken) {
+                throw rejectedSendError("Cannot send to a server-hosted Grok Bot without Cursor account credentials. Sign in to the Grok Bot desktop app, or set CURSOR_ACCESS_TOKEN for a matching account (GROK_BOT_GATEWAY_URL/TOKEN alone is not enough).", {
+                    status: 401,
+                    method: "SendGrokBotUserMessage",
+                    targetId: rec.id
+                });
+            }
+            assertGatewayActive(extra.signal);
+            const url = (0, _url_policy_js__rspack_import_4.Re)(backendBase(), {
+                kind: "backend"
+            }) + "/aiserver.v1.GrokBotService/SendGrokBotUserMessage";
+            const payload = {
+                agentId: rec.id,
+                messageId: body.clientNonce,
+                text: body.prompt,
+                sentAtMs: String(Date.now()),
+                ...body.replyToId ? {
+                    replyToId: body.replyToId
+                } : {}
+            };
+            let res, data;
+            try {
+                res = await fetch(url, {
+                    method: "POST",
+                    redirect: "error",
+                    signal: gatewayDeadline(undefined),
+                    headers: {
+                        ...(0, _headers_js__rspack_import_1._6)(creds.accessToken),
+                        ...creds.teamId === undefined ? {} : {
+                            "x-cursor-team-id": creds.teamId
+                        }
+                    },
+                    body: JSON.stringify(payload)
+                });
+                data = await readJson(res);
+            } catch (err) {
+                const error = err instanceof Error && !/delivery unknown/.test(err.message) ? Object.assign(new Error(err.message, {
+                    cause: err
+                }), err, {
+                    name: err.name
+                }) : err;
+                if (error && error.delivery == null) error.delivery = "unknown";
+                if (error && error.targetId == null) error.targetId = rec.id;
+                if (error !== err) error.message += " (delivery unknown; check the thread before resending)";
+                throw error;
+            }
+            if (!res.ok) {
+                const detail = data.message || data.error || data.raw || res.statusText;
+                const err = new GatewayError("SendGrokBotUserMessage failed: " + res.status + " " + (0, _url_policy_js__rspack_import_4.fp)(String(detail).slice(0, 300)), {
+                    status: res.status,
+                    method: "SendGrokBotUserMessage"
+                });
+                err.delivery = res.status < 500 ? "rejected" : "unknown";
+                err.targetId = rec.id;
+                throw err;
+            }
+            if (data.delivery === "GROK_BOT_USER_MESSAGE_DELIVERY_REFUSED") {
+                const detail = data.refusal?.message || data.refusal?.reason || "Message refused by server";
+                throw rejectedSendError("SendGrokBotUserMessage refused: " + (0, _url_policy_js__rspack_import_4.fp)(String(detail).slice(0, 300)), {
+                    status: 409,
+                    method: "SendGrokBotUserMessage",
+                    targetId: rec.id
+                });
+            }
+            const accepted = ACCEPTED_SERVER_DELIVERIES.has(data.delivery) || data.dispatched === true;
+            let messageId = null;
+            if (accepted) {
+                messageId = await transcriptEntryIdForNonce(session, rec.id, body.clientNonce, extra.signal);
+                if (!messageId) messageId = body.clientNonce;
+            }
+            return {
+                target: rec,
+                result: data && typeof data === "object" ? data : {},
+                delivery: accepted ? "accepted" : "unknown",
+                ...messageId ? {
+                    messageId
+                } : {}
+            };
+        }
         async function sendPrompt(session, ref, prompt, extra = {}) {
             assertGatewayActive(extra.signal);
             const rec = await resolveRef(session, ref, {
@@ -28744,12 +29028,18 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 clientNonce: extra.clientNonce || (0, node_crypto__rspack_import_0.randomUUID)()
             };
             if (extra.replyToId) body.replyToId = extra.replyToId;
+            if (rec.harness === "temporal") {
+                return sendServerUserMessage(session, rec, body, extra);
+            }
             let data;
             try {
                 data = await gatewayCall(session, "sendPrompt", body, {
                     signal: extra.signal
                 });
             } catch (err) {
+                if (isServerHostedSendPromptError(err)) {
+                    return sendServerUserMessage(session, rec, body, extra);
+                }
                 const delivery = err?.delivery ?? (err instanceof GatewayError && err.status != null && err.status < 500 ? "rejected" : "unknown");
                 const error = delivery === "unknown" && err instanceof Error && !/delivery unknown/.test(err.message) ? Object.assign(new Error(err.message, {
                     cause: err
@@ -28937,9 +29227,13 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             if (!body || typeof body !== "object") return {};
             const mapped = normalizeHeaderMap(body.gatewayHeaders || body.gateway_headers);
             if (Object.keys(mapped).length) return mapped;
-            const token = body.anyrunNetworkToken || body.anyrun_network_token || body.networkToken;
-            return token ? {
-                "x-anyrun-network-token": String(token)
+            const networkToken = body.anyrunNetworkToken || body.anyrun_network_token || body.networkToken;
+            if (networkToken) return {
+                "x-anyrun-network-token": String(networkToken)
+            };
+            const portToken = body.gatewayPortToken || body.gateway_port_token || body.anyrunPortToken || body.anyrun_port_token;
+            return portToken ? {
+                "x-anyrun-port-token": String(portToken)
             } : {};
         }
         function headersFromEnv() {
@@ -28958,7 +29252,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 ...session.gatewayHeaders || {}
             };
         }
-        function ensureSandboxHeaders(accessToken) {
+        function ensureSandboxHeaders1(accessToken) {
             return {
                 "content-type": "application/json",
                 "connect-protocol-version": "1",
@@ -28971,7 +29265,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
         __webpack_require__.d(__webpack_exports__, {
             A1: ()=>requestHeaders,
             Ew: ()=>headersFromEnsureSandbox,
-            _6: ()=>ensureSandboxHeaders,
+            _6: ()=>ensureSandboxHeaders1,
             bQ: ()=>mergeGatewayHeaders,
             dk: ()=>normalizeHeaderMap,
             gx: ()=>headersFromEnv
@@ -29697,7 +29991,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             const h = String(hostname || "").toLowerCase();
             return isCursorApiHostname(h) || h.endsWith(".cursorvm.com");
         }
-        function assertAllowedCredentialUrl(rawUrl, opts = {}) {
+        function assertAllowedCredentialUrl1(rawUrl, opts = {}) {
             const kind = opts.kind || "gateway";
             const label = kind === "backend" ? "backend URL" : "gateway URL";
             let parsed;
@@ -29744,18 +30038,18 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             }
             return String(rawUrl).replace(/\/$/, "");
         }
-        function redactSecrets(text) {
+        function redactSecrets1(text) {
             let s = String(text);
             s = s.replace(/(^|[\s,{;])((?:set-cookie|cookie)\s*[:=]\s*)([^\n;]+?)(?=\s+(?:set-cookie|cookie|authorization|proxy-authorization)\b|\s*$)/gi, "$1$2<redacted>");
             s = s.replace(/(^|[\s,{;])((?:authorization|proxy-authorization)\s*[:=]\s*)(\S+(?:\s+\S+)?)/gi, "$1$2<redacted>");
             s = s.replace(/Bearer\s+[A-Za-z0-9._+\/=-]+/gi, "Bearer <redacted>");
-            s = s.replace(/(["']?(?:authorization|gatewayToken|gateway_token|access_token|accessToken|refresh_token|refreshToken|token|x-anyrun-network-token|cookie|set-cookie)["']?\s*[:=]\s*["']?)([^"',\s}]+)/gi, "$1<redacted>");
-            s = s.replace(/(x-anyrun-network-token\s*[=:]\s*)(\S+)/gi, "$1<redacted>");
+            s = s.replace(/(["']?(?:authorization|gatewayToken|gateway_token|gatewayPortToken|gateway_port_token|access_token|accessToken|refresh_token|refreshToken|token|x-anyrun-network-token|x-anyrun-port-token|cookie|set-cookie)["']?\s*[:=]\s*["']?)([^"',\s}]+)/gi, "$1<redacted>");
+            s = s.replace(/(x-anyrun-(?:network|port)-token\s*[=:]\s*)(\S+)/gi, "$1<redacted>");
             return s;
         }
         __webpack_require__.d(__webpack_exports__, {
-            Re: ()=>assertAllowedCredentialUrl,
-            fp: ()=>redactSecrets
+            Re: ()=>assertAllowedCredentialUrl1,
+            fp: ()=>redactSecrets1
         });
     },
     "./src/core/user-machine-guidance.js" (__unused_rspack___webpack_module__, __webpack_exports__, __webpack_require__) {

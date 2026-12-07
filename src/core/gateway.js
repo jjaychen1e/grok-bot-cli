@@ -17,6 +17,7 @@ class GatewayError extends Error {
 // ponytail: fixed 30 s deadline and buffered byte cap; upgrade path is per-method budgets plus streaming reads.
 const GATEWAY_TIMEOUT_MS = 30000;
 export const GATEWAY_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const LIST_AGENTS_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
 const READ_ONLY_METHODS = new Set(["listAgents", "getAgentWorkflows", "getAgentTranscriptTail", "getAgentThread"]);
 const reconnectStates = new WeakMap();
 
@@ -70,7 +71,15 @@ function sessionFromApp(options) {
     // Descriptor present but unusable (e.g. Windows Local State missing). Fall
     // through to CURSOR_ACCESS_TOKEN → EnsureSandBox when that token is set.
     if (accessTokenFromEnv()) return null;
-    throw error instanceof Error ? new GatewayError(error.message) : error;
+    // An expired cached v4 descriptor (savedAtMs TTL or authorizationRefreshAtMs elapsed)
+    // falls through to EnsureSandBox via active app credentials, matching the desktop app.
+    if (error?.code === "EXPIRED_DESCRIPTOR" && hasGrokBotAppCredentials(options)) return null;
+    if (error instanceof Error) {
+      const wrapped = new GatewayError(error.message);
+      if ("code" in error && error.code !== undefined) wrapped.code = error.code;
+      throw wrapped;
+    }
+    throw error;
   }
   if (!loaded) return null;
   return {
@@ -108,8 +117,8 @@ async function readTextCapped(res, maxBytes) {
   return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer ?? c, c.byteOffset ?? 0, c.byteLength ?? c.length))).toString("utf8");
 }
 
-async function readJson(res) {
-  const text = await readTextCapped(res, GATEWAY_MAX_RESPONSE_BYTES);
+async function readJson(res, maxBytes = GATEWAY_MAX_RESPONSE_BYTES) {
+  const text = await readTextCapped(res, maxBytes);
   if (!text) return {};
   try {
     return JSON.parse(text);
@@ -212,7 +221,7 @@ async function refreshGateway(session, state, failedGeneration, signal) {
   assertGatewayActive(signal);
 }
 
-async function gatewayCall(session, method, body = {}, { signal, reconnected = false } = {}) {
+async function gatewayCall(session, method, body = {}, { signal, reconnected = false, maxResponseBytes } = {}) {
   assertGatewayActive(signal);
   const base = assertAllowedCredentialUrl(session.gatewayUrl, { kind: "gateway" });
   const url = base + "/api/" + method;
@@ -232,7 +241,7 @@ async function gatewayCall(session, method, body = {}, { signal, reconnected = f
   let res, data;
   try {
     res = await fetch(url, options);
-    data = await readJson(res);
+    data = await readJson(res, maxResponseBytes ?? (method === "listAgents" ? LIST_AGENTS_MAX_RESPONSE_BYTES : GATEWAY_MAX_RESPONSE_BYTES));
   } catch (error) {
     if (!prompt) assertGatewayActive(signal);
     throw error;
@@ -269,6 +278,7 @@ function asRecord(agent) {
     avatarColor: agent.avatarColor || "",
     ...(notify !== undefined ? { notifyOnAgentUpdates: Boolean(notify) } : {}),
     ...(hidden !== undefined ? { hiddenFromSidebar: Boolean(hidden) } : {}),
+    ...(agent.harness ? { harness: String(agent.harness) } : {}),
     isGroup: agent.isGroup === true || (agent.isGroup == null && Array.isArray(memberIds) && memberIds.length > 0),
     memberIds: Array.isArray(memberIds) ? memberIds : [],
   };
@@ -325,6 +335,47 @@ export async function createAgent(session, input) {
   return unwrapOne(data);
 }
 
+const PROFILE_FIELDS = ["name", "description", "title", "avatarShape", "avatarColor"];
+
+// Backend (Connect JSON) call with the app account's credentials; null for sessions without them
+// (GROK_BOT_GATEWAY_URL overrides), so callers fall back to the gateway alone.
+async function backendJson(session, method, body, signal) {
+  const state = reconnectStates.get(session);
+  if (!state) return null;
+  const credentials = state.accountKey
+    ? loadGrokBotAppCredentials({ ...state.appSessionOptions, expectedAccountKey: state.accountKey })
+    : { accessToken: state.accessToken };
+  if (!credentials?.accessToken) return null;
+  const url = assertAllowedCredentialUrl(backendBase(), { kind: "backend" }) + "/aiserver.v1.GrokBotService/" + method;
+  const res = await fetch(url, {
+    method: "POST",
+    redirect: "error",
+    signal: gatewayDeadline(signal),
+    headers: {
+      ...ensureSandboxHeaders(credentials.accessToken),
+      "x-cursor-client-os": process.platform,
+      "x-cursor-client-source": "sand-desktop",
+      "x-ghost-mode": "true",
+      "x-request-id": randomUUID(),
+      ...(credentials.teamId === undefined ? {} : { "x-cursor-team-id": credentials.teamId }),
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await readJson(res);
+  if (!res.ok) {
+    const detail = data.message || data.error || data.raw || res.statusText;
+    throw new GatewayError(method + " failed: " + res.status + " " + redactSecrets(String(detail).slice(0, 300)), { status: res.status, method });
+  }
+  return data;
+}
+
+// The backend id of a cloud bot this account owns, or null (local bots, groups we don't own, no credentials).
+async function ownedServerAgentId(session, agentId) {
+  const data = await backendJson(session, "ListGrokBotAgents", {});
+  const agent = (data?.agents || []).find((a) => a.agentId === agentId);
+  return agent && agent.viewerIsOwner !== false && agent.harness === "temporal" ? String(agent.id) : null;
+}
+
 export async function updateAgent(session, ref, patch = {}) {
   const rec = await resolveRef(session, ref);
   if (patch.name !== undefined && !String(patch.name).trim()) {
@@ -337,7 +388,20 @@ export async function updateAgent(session, ref, patch = {}) {
   if (patch.title !== undefined) profile.title = String(patch.title);
   if (patch.avatarShape !== undefined) profile.avatarShape = assertAvatar("shape", patch.avatarShape, AVATAR_SHAPES);
   if (patch.avatarColor !== undefined) profile.avatarColor = assertAvatar("color", patch.avatarColor, AVATAR_COLORS);
-  await gatewayCall(session, "updateAgent", { id: rec.id, profile });
+  // Grok Bot 1.1 keeps cloud bots' profiles on the backend: like the app, save the edited fields there
+  // first, then tell the box which fields the server now holds. A box-only write is undone by the next sync.
+  const editedFields = PROFILE_FIELDS.filter((field) => patch[field] !== undefined);
+  if (editedFields.length) {
+    let held = {};
+    const serverId = await ownedServerAgentId(session, rec.id);
+    if (serverId) {
+      const changed = Object.fromEntries(editedFields.map((field) => [field, profile[field]]));
+      const saved = await backendJson(session, "UpdateGrokBotAgent", { id: serverId, ...changed, partialUpdate: true });
+      const savedAtMs = Number(saved?.agent?.updatedAtMs);
+      held = { serverHeldFields: editedFields, ...(savedAtMs > 0 ? { serverSavedAtMs: savedAtMs } : {}) };
+    }
+    await gatewayCall(session, "updateAgent", { id: rec.id, profile, editedFields, ...held });
+  }
   if (patch.notifyOnAgentUpdates !== undefined) {
     await gatewayCall(session, "setAgentNotifyOnUpdates", { id: rec.id, isEnabled: Boolean(patch.notifyOnAgentUpdates) });
   }
@@ -442,15 +506,35 @@ function normalizeMemberIds(records, memberRefs) {
   return [...memberIds];
 }
 
+// Grok Bot 1.1 creates groups ("rooms") on the backend with CreateGrokBotRoom; the box mirrors them.
+// The gateway's createGroup now answers 502 "A Sand box session is not permitted" for box credentials.
+async function backendCreateRoom(session, { name, description, memberAgentIds }) {
+  const clientNonce = randomUUID();
+  const data = await backendJson(session, "CreateGrokBotRoom", {
+    agentId: clientNonce,
+    name,
+    description,
+    memberAgentIds,
+    humanMemberUserIds: [],
+  });
+  if (data === null) return null;
+  if (data?.agent?.agentId !== clientNonce) {
+    throw new GatewayError("CreateGrokBotRoom did not confirm the new group's id", { method: "CreateGrokBotRoom" });
+  }
+  // Wait (briefly) for the box to mirror the room so follow-up edits can resolve it.
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const rec = (await listAgents(session)).find((r) => r.id === clientNonce);
+    if (rec) return rec;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  return { id: clientNonce, name, description, memberIds: memberAgentIds, isGroup: true };
+}
+
 export async function createGroup(session, input) {
   const records = await listAgents(session);
   const memberAgentIds = normalizeMemberIds(records, input.memberIds || []);
-  const data = await gatewayCall(session, "createGroup", {
-    name: input.name,
-    description: input.description || "",
-    memberAgentIds,
-  });
-  const rec = unwrapOne(data);
+  const fields = { name: input.name, description: input.description || "", memberAgentIds };
+  const rec = await backendCreateRoom(session, fields) ?? unwrapOne(await gatewayCall(session, "createGroup", fields));
   const extras = {};
   if (input.title) extras.title = input.title;
   if (input.avatarShape) extras.avatarShape = input.avatarShape;
@@ -489,6 +573,124 @@ export async function removeGroupMember(session, groupRef, memberRef) {
   return setGroupMembers(session, group.id, next);
 }
 
+const ACCEPTED_SERVER_DELIVERIES = new Set([
+  "GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_BOX",
+  "GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_TEMPORAL",
+  "GROK_BOT_USER_MESSAGE_DELIVERY_DUPLICATE",
+]);
+
+function isServerHostedSendPromptError(err) {
+  if (!(err instanceof GatewayError) || err.status !== 409) return false;
+  return /runs on the server|can't message it|cannot message it|update the app/i.test(err.message || "");
+}
+
+function rejectedSendError(message, { status, method, targetId, cause } = {}) {
+  const err = cause instanceof Error
+    ? Object.assign(new GatewayError(message, { status, method }), { cause })
+    : new GatewayError(message, { status, method });
+  err.delivery = "rejected";
+  if (targetId != null) err.targetId = targetId;
+  return err;
+}
+
+function backendCredentialsForSession(session) {
+  const state = reconnectStates.get(session);
+  if (state?.accountKey) {
+    return loadGrokBotAppCredentials({
+      ...state.appSessionOptions,
+      expectedAccountKey: state.accountKey,
+    });
+  }
+  if (state?.accessToken) {
+    return { accessToken: state.accessToken };
+  }
+  // Explicit GROK_BOT_GATEWAY_* overrides are not bound to a Cursor account; do not
+  // guess CURSOR_ACCESS_TOKEN from the environment (it may belong to another account).
+  if (gatewayOverride()) return null;
+  return loadGrokBotAppCredentials() || (accessTokenFromEnv() ? { accessToken: accessTokenFromEnv() } : null);
+}
+
+async function sendServerUserMessage(session, rec, body, extra = {}) {
+  let creds;
+  try {
+    creds = backendCredentialsForSession(session);
+  } catch (error) {
+    throw rejectedSendError(
+      "Cannot send to a server-hosted Grok Bot: " + (error instanceof Error ? error.message : String(error)),
+      { status: 401, method: "SendGrokBotUserMessage", targetId: rec.id, cause: error },
+    );
+  }
+  if (!creds?.accessToken) {
+    throw rejectedSendError(
+      "Cannot send to a server-hosted Grok Bot without Cursor account credentials. Sign in to the Grok Bot desktop app, or set CURSOR_ACCESS_TOKEN for a matching account (GROK_BOT_GATEWAY_URL/TOKEN alone is not enough).",
+      { status: 401, method: "SendGrokBotUserMessage", targetId: rec.id },
+    );
+  }
+  assertGatewayActive(extra.signal);
+  const url = assertAllowedCredentialUrl(backendBase(), { kind: "backend" }) + "/aiserver.v1.GrokBotService/SendGrokBotUserMessage";
+  const payload = {
+    agentId: rec.id,
+    messageId: body.clientNonce,
+    text: body.prompt,
+    sentAtMs: String(Date.now()),
+    ...(body.replyToId ? { replyToId: body.replyToId } : {}),
+  };
+  let res, data;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      redirect: "error",
+      signal: gatewayDeadline(undefined),
+      headers: {
+        ...ensureSandboxHeaders(creds.accessToken),
+        ...(creds.teamId === undefined ? {} : { "x-cursor-team-id": creds.teamId }),
+      },
+      body: JSON.stringify(payload),
+    });
+    data = await readJson(res);
+  } catch (err) {
+    const error = err instanceof Error && !/delivery unknown/.test(err.message)
+      ? Object.assign(new Error(err.message, { cause: err }), err, { name: err.name })
+      : err;
+    if (error && error.delivery == null) error.delivery = "unknown";
+    if (error && error.targetId == null) error.targetId = rec.id;
+    if (error !== err) error.message += " (delivery unknown; check the thread before resending)";
+    throw error;
+  }
+  if (!res.ok) {
+    const detail = data.message || data.error || data.raw || res.statusText;
+    const err = new GatewayError("SendGrokBotUserMessage failed: " + res.status + " " + redactSecrets(String(detail).slice(0, 300)), {
+      status: res.status,
+      method: "SendGrokBotUserMessage",
+    });
+    err.delivery = res.status < 500 ? "rejected" : "unknown";
+    err.targetId = rec.id;
+    throw err;
+  }
+  if (data.delivery === "GROK_BOT_USER_MESSAGE_DELIVERY_REFUSED") {
+    const detail = data.refusal?.message || data.refusal?.reason || "Message refused by server";
+    throw rejectedSendError("SendGrokBotUserMessage refused: " + redactSecrets(String(detail).slice(0, 300)), {
+      status: 409,
+      method: "SendGrokBotUserMessage",
+      targetId: rec.id,
+    });
+  }
+  const accepted = ACCEPTED_SERVER_DELIVERIES.has(data.delivery) || data.dispatched === true;
+  // Prefer a transcript entry id when the gateway can see it. SendGrokBotUserMessage uses the
+  // clientNonce as its server-side messageId, so fall back to that nonce only after acceptance.
+  let messageId = null;
+  if (accepted) {
+    messageId = await transcriptEntryIdForNonce(session, rec.id, body.clientNonce, extra.signal);
+    if (!messageId) messageId = body.clientNonce;
+  }
+  return {
+    target: rec,
+    result: data && typeof data === "object" ? data : {},
+    delivery: accepted ? "accepted" : "unknown",
+    ...(messageId ? { messageId } : {}),
+  };
+}
+
 export async function sendPrompt(session, ref, prompt, extra = {}) {
   assertGatewayActive(extra.signal);
   const rec = await resolveRef(session, ref, { signal: extra.signal });
@@ -498,10 +700,18 @@ export async function sendPrompt(session, ref, prompt, extra = {}) {
     clientNonce: extra.clientNonce || randomUUID(),
   };
   if (extra.replyToId) body.replyToId = extra.replyToId;
+  if (rec.harness === "temporal") {
+    return sendServerUserMessage(session, rec, body, extra);
+  }
   let data;
   try {
     data = await gatewayCall(session, "sendPrompt", body, { signal: extra.signal });
   } catch (err) {
+    // Only retry through the backend when the box explicitly says the bot is server-hosted.
+    // Other 409s (busy, duplicate, policy) must not cause a second delivery.
+    if (isServerHostedSendPromptError(err)) {
+      return sendServerUserMessage(session, rec, body, extra);
+    }
     // Delivery states: the server answered no (rejected) vs the request may have landed (unknown).
     // Never retry an unknown delivery blindly; read the thread first.
     const delivery = err?.delivery ?? (err instanceof GatewayError && err.status != null && err.status < 500 ? "rejected" : "unknown");
